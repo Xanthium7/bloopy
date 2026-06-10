@@ -1,7 +1,7 @@
 import { createCliRenderer, InputRenderable } from "@opentui/core";
 import { createRoot, useKeyboard } from "@opentui/react";
 import { useRef, useState } from "react";
-import { AiResponse, parseResponse } from "../utils/ai";
+import { AiResponse, memory } from "../utils/ai";
 import { bashTool } from "../utils/tools";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -11,46 +11,68 @@ function App() {
   const inputRef = useRef<InputRenderable>(null);
 
   const getAiResponse = async (initialPrompt: string) => {
-    let currentPrompt = initialPrompt;
+    
     let keepGoing = true;
+    memory.value = [
+      {
+        role: "user",
+        parts: [{ text: initialPrompt }]
+      }
+    ];
 
     try {
       while (keepGoing) {
         setContents("Thinking...");
-        const res = await AiResponse(currentPrompt);
-        if (!res) {
+        const response = await AiResponse();
+        
+        const candidate = response?.candidates?.[0];
+        if (!candidate) {
           setContents("No response from AI");
           break;
         }
 
-        if (res.startsWith("Error:")) {
-          setContents(res);
-          break;
-        }
-        
-        setContents(res);
-        currentPrompt = currentPrompt + "\n\nAgent response: " + res;
+        // Push model turn to memory
+        memory.value.push(candidate.content);
 
-        const parsed = parseResponse(res);
-        if (parsed.type === "bash") {
-          setContents("Agent wants to run command:\n" + parsed.content);
-          await sleep(2000); // sim delay
+        // Check for functionCalls
+        if (response.functionCalls && response.functionCalls.length > 0) {
+          const functionCall = response.functionCalls[0];
           
-          setContents("Executing: " + parsed.content + " ...");
-          const toolResult = bashTool(parsed.content);
-          await sleep(500); 
-          
-          setContents(`Tool Output:\n${toolResult.content}`);
-          await sleep(2500); 
-          
-          const exitCode = toolResult.type === "error" ? 1 : 0;
-          const toolMessage = `\n\n<result>\n${toolResult.content}\nexit_code: ${exitCode}\n</result>`;
-          
-          currentPrompt = currentPrompt + toolMessage;
-        } else if (parsed.type === "completed") {
-          setContents("Task Completed:\n" + parsed.content);
-          keepGoing = false;
+          if (functionCall.name === "run_bash_command") {
+            const command = functionCall.args.command;
+            setContents("Agent wants to run command:\n" + command);
+            await sleep(2000); // sim delay
+            
+            setContents("Executing: " + command + " ...");
+            const toolResult = bashTool(command);
+            await sleep(500); 
+            
+            setContents(`Tool Output:\n${toolResult.content}`);
+            
+            // Push FunctionResponse to memory
+            memory.value.push({
+              role: "user",
+              parts: [{
+                functionResponse: {
+                  name: functionCall.name,
+                  response: { output: toolResult.content }
+                }
+              }]
+            });
+            await sleep(1500); 
+            
+          } else if (functionCall.name === "complete_task") {
+            const summary = functionCall.args.summary;
+            setContents("Task Completed:\n" + summary);
+            keepGoing = false;
+          } else {
+            setContents(`Unknown function call: ${functionCall.name}`);
+            keepGoing = false;
+          }
         } else {
+          // Fallback if model responded with text only
+          const text = response.text;
+          setContents(text || "No text output");
           keepGoing = false;
         }
       }
